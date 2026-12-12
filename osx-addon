@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# osx-addon — contract-compliant wrapper around upstream osx-proxmox-next
+# (lucid-fabrics/osx-proxmox-next), so a macOS VM behaves as an independent
+# host-tools addon alongside realpc-clean-build and pve-intel-gpu.
+#
+# What this wrapper guarantees (CONTRACT v2):
+#   * every mutating call runs under the shared lock /run/lock/pve-host-tools.lock
+#   * it acts only on VMs it owns (tag ht-osx); plain VMs are never touched
+#   * it refuses a VM already owned by another identity (ht-realpc)
+#   * it NEVER runs upstream's host-GPU / host-fix operations on this host
+#     (gpu-setup, igpu-install) — the Intel IGD 00:02.0 belongs to pve-intel-gpu,
+#     and UHD 630 / Comet Lake is not supported by upstream's iGPU path anyway
+#   * Mac VMs run headless (noVNC, software framebuffer) — no GPU is assigned
+#
+# Upstream itself is used UNMODIFIED and pinned; we embed it, we do not fork it.
+
+set -euo pipefail
+
+# ============================================================================
+# CONFIG BLOCK — edit these, or override any of them in /etc/osx-addon/config.env
+# ============================================================================
+OSX_ADDON_VERSION="0.1.0"
+
+# Upstream osx-proxmox-next: where it is embedded and which revision is pinned.
+# Pin UPSTREAM_REF to a tag or commit for reproducible builds; "main" tracks tip.
+UPSTREAM_REPO="https://github.com/lucid-fabrics/osx-proxmox-next"
+UPSTREAM_REF="main"
+UPSTREAM_DIR="/opt/osx-proxmox-next"
+OSX_CLI="osx-next-cli"                       # resolved from UPSTREAM_DIR venv if present
+
+# Ownership / locking (shared with the other host-tools addons).
+HT_LOCK_PATH="/run/lock/pve-host-tools.lock"
+HT_LOCK_WAIT="60"
+IDENTITY_TAG="ht-osx"
+
+# Host-resource guardrails.
+IGD_BDF="0000:00:02.0"                        # Intel IGD owned by pve-intel-gpu
+VGPU_STATE="/var/lib/pve-intel-gpu/state"     # read-only: we refuse ops touching IGD
+
+# Upstream subcommands this host must NEVER run (host kernel/vfio/GPU territory).
+FORBIDDEN_SUBCMDS="gpu-setup igpu-install"
+
+# State.
+STATE_DIR="/var/lib/osx-addon"
+CONTRACT_VERSION="2"
+# ============================================================================
+# END CONFIG BLOCK
+# ============================================================================
+
+[ -f /etc/osx-addon/config.env ] && . /etc/osx-addon/config.env
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export HT_LOCK_PATH HT_LOCK_WAIT
+. "$SELF_DIR/lib/ht-tags.sh"
+
+log()  { printf '[osx-addon] %s\n' "$*" >&2; }
+die()  { printf '[osx-addon:ERROR] %s\n' "$*" >&2; exit 1; }
+banner() { printf '=== osx-addon v%s (CONTRACT v%s) ===\n' "$OSX_ADDON_VERSION" "$CONTRACT_VERSION" >&2; }
+
+resolve_cli() {
+    if [ -x "$UPSTREAM_DIR/.venv/bin/$OSX_CLI" ]; then
+        OSX_CLI="$UPSTREAM_DIR/.venv/bin/$OSX_CLI"
+    elif command -v "$OSX_CLI" >/dev/null 2>&1; then
+        OSX_CLI="$(command -v "$OSX_CLI")"
+    else
+        die "upstream $OSX_CLI not found; run: $0 preflight (and ./install.sh)"
+    fi
+}
+
+# Refuse any upstream invocation that strays into forbidden host territory.
+guard_args() {
+    local a
+    for a in "$@"; do
+        case " $FORBIDDEN_SUBCMDS " in
+            *" $a "*) die "subcommand '$a' is disabled on this host (IGD 00:02.0 belongs to pve-intel-gpu; macOS VMs run headless)";;
+        esac
+    done
+}
+
+# Refuse if the Intel IGD is in play for the requested op (defence in depth).
+assert_igd_untouched() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            *"$IGD_BDF"*|*"0000:00:02."*|*"00:02.0"*)
+                die "operation references the Intel IGD ($a); that device is owned by pve-intel-gpu";;
+        esac
+    done
+}
+
+write_state() {
+    mkdir -p "$STATE_DIR"
+    { echo "CONTRACT_VERSION=$CONTRACT_VERSION"
+      echo "ADDON_VERSION=$OSX_ADDON_VERSION"
+      echo "LAST_OP=$1"
+      echo "LAST_VMID=${2:-}"
+      echo "LAST_TS=$(date -u +%FT%TZ)"
+    } > "$STATE_DIR/state"
+}
+
+# --- commands --------------------------------------------------------------
+
+cmd_version() { echo "$OSX_ADDON_VERSION"; }
+
+cmd_preflight() {
+    banner
+    local ok=1
+    command -v qm >/dev/null 2>&1 || { log "MISSING: qm (not a Proxmox host?)"; ok=0; }
+    if [ -x "$UPSTREAM_DIR/.venv/bin/$OSX_CLI" ] || command -v "$OSX_CLI" >/dev/null 2>&1; then
+        log "OK: upstream osx-next CLI present"
+    else
+        log "MISSING: upstream osx-next (run ./install.sh)"; ok=0
+    fi
+    if [ -r "$VGPU_STATE" ]; then
+        log "note: pve-intel-gpu state present — IGD $IGD_BDF is managed there, osx-addon will not touch it"
+    fi
+    log "lock: $HT_LOCK_PATH (wait ${HT_LOCK_WAIT}s)"
+    log "identity tag: $IDENTITY_TAG ; forbidden upstream subcmds: $FORBIDDEN_SUBCMDS"
+    [ "$ok" = 1 ] && log "preflight: OK" || die "preflight: issues above"
+}
+
+cmd_claim()   { [ -n "${1:-}" ] || die "usage: osx-addon claim <vmid>"; ht_claim_identity "$1" osx; write_state claim "$1"; }
+cmd_unclaim() { [ -n "${1:-}" ] || die "usage: osx-addon unclaim <vmid>"; ht_with_lock ht_remove_tag "$1" "$IDENTITY_TAG"; log "VM $1 unclaimed ($IDENTITY_TAG removed)"; write_state unclaim "$1"; }
+
+# create: claim (if free) then build a HEADLESS macOS VM via upstream apply.
+# --dry-run previews only: no tag write, no --execute, no changes.
+cmd_create() {
+    local vmid="" macos="" cores=4 memory=8192 disk=64 execute=1
+    local -a extra=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --vmid)    vmid="$2"; shift 2;;
+            --macos)   macos="$2"; shift 2;;
+            --cores)   cores="$2"; shift 2;;
+            --memory)  memory="$2"; shift 2;;
+            --disk)    disk="$2"; shift 2;;
+            --dry-run) execute=0; shift;;
+            --)        shift; extra+=("$@"); break;;
+            *)         extra+=("$1"); shift;;
+        esac
+    done
+    [ -n "$vmid" ] && [ -n "$macos" ] || die "usage: osx-addon create --vmid N --macos NAME [--cores C --memory MB --disk GB] [--dry-run] [-- <extra upstream flags>]"
+    guard_args "${extra[@]:-}"; assert_igd_untouched "${extra[@]:-}"
+    resolve_cli
+    banner
+
+    local -a apply=(apply --vmid "$vmid" --macos "$macos" --cores "$cores" --memory "$memory" --disk "$disk")
+    [ "${#extra[@]}" -gt 0 ] && apply+=("${extra[@]}")
+
+    if [ "$execute" = 0 ]; then
+        # preview: refuse a foreign identity (read-only), but write no tag.
+        local owner; owner="$(ht_identity_of "$vmid")"
+        [ -n "$owner" ] && [ "$owner" != osx ] && die "VM $vmid is owned by ht-$owner; refusing (single identity owner)"
+        "$OSX_CLI" "${apply[@]}"
+        log "dry-run only: no changes made, VM $vmid not claimed"
+        return 0
+    fi
+
+    # single identity owner: claim refuses if ht-realpc already owns the VM.
+    ht_claim_identity "$vmid" osx
+    ht_with_lock "$OSX_CLI" apply --execute "${apply[@]:1}"
+    write_state create "$vmid"
+    log "created headless macOS VM $vmid ($macos) — connect via noVNC console"
+}
+
+# run: guarded pass-through to upstream for owned VMs (edit/clone/post-install/...).
+cmd_run() {
+    [ "${1:-}" = "--vmid" ] || die "usage: osx-addon run --vmid N -- <upstream subcommand and flags>"
+    local vmid="$2"; shift 2
+    [ "${1:-}" = "--" ] && shift
+    [ $# -gt 0 ] || die "no upstream command given after --"
+    guard_args "$@"; assert_igd_untouched "$@"
+    ht_require_owner "$vmid" "$IDENTITY_TAG"
+    resolve_cli
+    banner
+    ht_with_lock "$OSX_CLI" "$@" --vmid "$vmid"
+    write_state "run:$1" "$vmid"
+}
+
+# doctor: read-only upstream diagnostics for an owned VM (no lock needed).
+cmd_doctor() {
+    [ -n "${1:-}" ] || die "usage: osx-addon doctor <vmid>"
+    ht_require_owner "$1" "$IDENTITY_TAG"
+    resolve_cli
+    banner
+    "$OSX_CLI" doctor --vmid "$1"
+}
+
+usage() {
+    banner
+    cat >&2 <<EOF
+usage: osx-addon <command>
+
+  version                         print addon version
+  preflight                       check host + upstream readiness
+  claim   <vmid>                  tag VM as $IDENTITY_TAG (refuses if ht-realpc owns it)
+  unclaim <vmid>                  remove $IDENTITY_TAG from VM
+  create  --vmid N --macos NAME [--cores C --memory MB --disk GB] [--dry-run] [-- <extra>]
+                                  claim + build a HEADLESS macOS VM via upstream (--dry-run previews only)
+  run     --vmid N -- <upstream subcommand+flags>
+                                  guarded pass-through (edit/clone/post-install) on an owned VM
+  doctor  <vmid>                  upstream read-only diagnostics on an owned VM
+
+Disabled on this host: $FORBIDDEN_SUBCMDS
+EOF
+    exit 1
+}
+
+main() {
+    local cmd="${1:-}"; shift || true
+    case "$cmd" in
+        version)  cmd_version ;;
+        preflight) cmd_preflight ;;
+        claim)    cmd_claim "$@" ;;
+        unclaim)  cmd_unclaim "$@" ;;
+        create)   cmd_create "$@" ;;
+        run)      cmd_run "$@" ;;
+        doctor)   cmd_doctor "$@" ;;
+        -h|--help|help|"") usage ;;
+        *) die "unknown command: $cmd (try: osx-addon help)" ;;
+    esac
+}
+main "$@"
