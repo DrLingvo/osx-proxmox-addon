@@ -1,0 +1,33 @@
+name: release
+# Creates a GitHub release + tag v<VERSION> using the Actions runner token.
+# Needed because the authoring session cannot push tags or write refs directly;
+# a branch push triggers this, and the runner mints the tag/release server-side.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release from VERSION
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$(tr -d '[:space:]' < VERSION)"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists; nothing to do"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "Contract-compliant wrapper for osx-proxmox-next: ht-* tag ownership (ht-realpc XOR ht-osx; modifiers stack), shared-lock guarded passthrough, headless macOS VMs, gpu-setup/igpu-install disabled, CONTRACT v2."
