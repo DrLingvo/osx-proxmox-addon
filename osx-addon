@@ -19,7 +19,7 @@ set -euo pipefail
 # ============================================================================
 # CONFIG BLOCK — edit these, or override any of them in /etc/osx-addon/config.env
 # ============================================================================
-OSX_ADDON_VERSION="0.1.2"
+OSX_ADDON_VERSION="0.1.3"
 
 # Upstream osx-proxmox-next: where it is embedded and which revision is pinned.
 # Pin UPSTREAM_REF to a tag or commit for reproducible builds; "main" tracks tip.
@@ -109,7 +109,9 @@ cmd_version() { echo "$OSX_ADDON_VERSION"; }
 cmd_preflight() {
     banner
     local ok=1
-    command -v qm >/dev/null 2>&1 || { log "MISSING: qm (not a Proxmox host?)"; ok=0; }
+    command -v qm   >/dev/null 2>&1 || { log "MISSING: qm (not a Proxmox host?)"; ok=0; }
+    command -v curl >/dev/null 2>&1 || { log "MISSING: curl (needed by install.sh)"; ok=0; }
+    python3 -c 'import ensurepip' >/dev/null 2>&1 || log "note: python3-venv missing — install.sh auto-installs it"
     if [ -x "$UPSTREAM_DIR/.venv/bin/$OSX_CLI" ] || command -v "$OSX_CLI" >/dev/null 2>&1; then
         log "OK: upstream osx-next CLI present"
     else
