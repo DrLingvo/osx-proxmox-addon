@@ -1,7 +1,9 @@
 name: release
-# Creates a GitHub release + tag v<VERSION> using the Actions runner token.
-# Needed because the authoring session cannot push tags or write refs directly;
-# a branch push triggers this, and the runner mints the tag/release server-side.
+# Creates a GitHub release + tag v<VERSION> and attaches a tarball asset,
+# using the Actions runner token. Needed because the authoring session cannot
+# push tags or write refs directly; a branch push triggers this, and the runner
+# mints the tag/release server-side. The asset lets hosts install via curl+tar
+# (no git on the Proxmox host).
 
 on:
   push:
@@ -16,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Create release from VERSION
+      - name: Build asset and create release from VERSION
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -26,8 +28,14 @@ jobs:
             echo "release $TAG already exists; nothing to do"
             exit 0
           fi
+          ASSET="osx-proxmox-addon-$TAG.tar.gz"
+          mkdir -p dist/osx-proxmox-addon
+          cp -r osx-addon lib install.sh config.env CONTRACT.md README.md VERSION tests \
+            dist/osx-proxmox-addon/
+          tar -czf "$ASSET" -C dist osx-proxmox-addon
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "Contract-compliant wrapper for osx-proxmox-next: ht-* tag ownership (ht-realpc XOR ht-osx; modifiers stack), shared-lock guarded passthrough, headless macOS VMs, gpu-setup/igpu-install disabled, CONTRACT v2."
+            --notes "Contract-compliant wrapper for osx-proxmox-next: ht-* tag ownership (ht-realpc XOR ht-osx; modifiers stack), shared-lock guarded passthrough, headless macOS VMs, gpu-setup/igpu-install disabled, CONTRACT v2. Host install: curl the attached $ASSET (no git needed)." \
+            "$ASSET"
