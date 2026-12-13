@@ -19,7 +19,7 @@ set -euo pipefail
 # ============================================================================
 # CONFIG BLOCK — edit these, or override any of them in /etc/osx-addon/config.env
 # ============================================================================
-OSX_ADDON_VERSION="0.1.0"
+OSX_ADDON_VERSION="0.1.2"
 
 # Upstream osx-proxmox-next: where it is embedded and which revision is pinned.
 # Pin UPSTREAM_REF to a tag or commit for reproducible builds; "main" tracks tip.
@@ -43,6 +43,10 @@ FORBIDDEN_SUBCMDS="gpu-setup igpu-install"
 # State.
 STATE_DIR="/var/lib/osx-addon"
 CONTRACT_VERSION="2"
+
+# selftest: default scratch VMID for the throwaway VM it creates and destroys.
+# Override on the command line (osx-addon selftest <free-vmid>) or here.
+SELFTEST_VMID="99000"
 # ============================================================================
 # END CONFIG BLOCK
 # ============================================================================
@@ -186,6 +190,41 @@ cmd_doctor() {
     "$OSX_CLI" doctor --vmid "$1"
 }
 
+# selftest: live ownership checks against real qm, on a throwaway VM that this
+# command creates and destroys itself. Needs NO pre-existing/spare VM and never
+# touches any other VM. Refuses if the scratch VMID is already in use.
+cmd_selftest() {
+    local vmid="${1:-$SELFTEST_VMID}"
+    command -v qm >/dev/null 2>&1 || die "qm not found (run on the Proxmox host)"
+    qm status "$vmid" >/dev/null 2>&1 && die "VMID $vmid already exists; pick a free id: osx-addon selftest <free-vmid>"
+    banner
+    log "creating throwaway VM $vmid (diskless, no OS) for ownership checks"
+    qm create "$vmid" --name osx-addon-selftest --memory 512 --cores 1 >/dev/null
+    trap 'qm destroy "'"$vmid"'" --purge >/dev/null 2>&1 && echo "[osx-addon] removed throwaway VM '"$vmid"'" >&2' EXIT
+
+    local rc=0
+    _st() { if eval "$2"; then echo "ok  - $1" >&2; else echo "FAIL- $1" >&2; rc=1; fi; }
+
+    ht_claim_identity "$vmid" osx >/dev/null 2>&1 || true
+    _st "claim writes ht-osx"                 'ht_has_tag "$vmid" ht-osx'
+    ht_claim_identity "$vmid" osx >/dev/null 2>&1 || true
+    _st "claim is idempotent (single ht-osx)" '[ "$(ht_get_tags "$vmid" | grep -cx ht-osx)" = 1 ]'
+
+    ht_with_lock ht_remove_tag "$vmid" ht-osx >/dev/null 2>&1 || true
+    ht_with_lock ht_add_tag    "$vmid" ht-realpc >/dev/null 2>&1 || true
+    if ht_claim_identity "$vmid" osx >/dev/null 2>&1; then
+        echo "FAIL- single-identity: osx claim should be refused on ht-realpc VM" >&2; rc=1
+    else
+        echo "ok  - single-identity: osx claim refused on ht-realpc VM" >&2
+    fi
+
+    ht_with_lock ht_remove_tag "$vmid" ht-realpc >/dev/null 2>&1 || true
+    _st "unclaim/remove leaves no ht-* tag"   '! ht_has_tag "$vmid" ht-realpc && ! ht_has_tag "$vmid" ht-osx'
+
+    [ "$rc" = 0 ] && log "selftest: PASS" || log "selftest: FAILURES above"
+    return "$rc"
+}
+
 usage() {
     banner
     cat >&2 <<EOF
@@ -200,6 +239,7 @@ usage: osx-addon <command>
   run     --vmid N -- <upstream subcommand+flags>
                                   guarded pass-through (edit/clone/post-install) on an owned VM
   doctor  <vmid>                  upstream read-only diagnostics on an owned VM
+  selftest [vmid]                 create a throwaway VM, verify ownership logic live, destroy it
 
 Disabled on this host: $FORBIDDEN_SUBCMDS
 EOF
@@ -216,6 +256,7 @@ main() {
         create)   cmd_create "$@" ;;
         run)      cmd_run "$@" ;;
         doctor)   cmd_doctor "$@" ;;
+        selftest) cmd_selftest "$@" ;;
         -h|--help|help|"") usage ;;
         *) die "unknown command: $cmd (try: osx-addon help)" ;;
     esac
